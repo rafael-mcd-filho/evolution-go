@@ -331,8 +331,18 @@ func (w whatsmeowService) ReconnectClient(instanceId string) error {
 		w.loggerWrapper.GetLogger(instanceId).LogWarn("[%s] Failed to update disconnect status: %v", instanceId, err)
 	}
 
-	// Passo 4: Aguardar um pouco para garantir limpeza completa
-	time.Sleep(2 * time.Second)
+	// Passo 4: Aguardar um pouco para garantir limpeza completa. O canal reservado aqui
+	// é fechado se, durante a espera, a instância for desconectada ou iniciada por outro
+	// caminho; nos dois casos esta reconexão não vale mais.
+	killChan := w.InitKillChannel(instanceId)
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-killChan:
+		w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Reconnection cancelled: instance was stopped or started meanwhile", instanceId)
+		return nil
+	}
 
 	// Passo 5: Iniciar nova instância como se fosse a primeira vez
 	w.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Starting fresh instance", instanceId)
@@ -808,6 +818,10 @@ var (
 	qrFirstCodeTTL = 60 * time.Second
 	qrNextCodeTTL  = 20 * time.Second
 )
+
+// streamReplacedBackoff is how long to wait before taking the connection back after
+// another client replaced it.
+var streamReplacedBackoff = 60 * time.Second
 
 // isCurrentSession reports whether mycli is still the live session of its instance,
 // i.e. it was not killed and no newer client took its place.
@@ -1308,8 +1322,19 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 	case *events.StreamReplaced:
 		mycli.loggerWrapper.GetLogger(mycli.userID).LogWarn("[%s] Received StreamReplaced event (Outdated Client or Multi-Device conflict). Backing off for 60 seconds before reconnecting...", mycli.userID)
 
+		backoff := streamReplacedBackoff
 		go func(instanceID string) {
-			time.Sleep(60 * time.Second)
+			timer := time.NewTimer(backoff)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-mycli.killChan:
+			}
+			// Disconnected or restarted during the back-off: reconnecting now would undo it.
+			if !mycli.isCurrentSession() {
+				mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] Session ended during StreamReplaced back-off, not reconnecting", instanceID)
+				return
+			}
 			mycli.loggerWrapper.GetLogger(instanceID).LogInfo("[%s] Attempting to reconnect after StreamReplaced back-off", instanceID)
 
 			if err := mycli.service.ReconnectClient(instanceID); err != nil {

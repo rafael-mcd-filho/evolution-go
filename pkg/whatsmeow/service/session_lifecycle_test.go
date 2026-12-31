@@ -36,6 +36,10 @@ func (r *fakeInstanceRepository) UpdateQrcode(_ string, qr string) error {
 
 func (r *fakeInstanceRepository) UpdateConnected(string, bool, string) error { return nil }
 
+func (r *fakeInstanceRepository) GetInstanceByID(id string) (*instance_model.Instance, error) {
+	return &instance_model.Instance{Id: id, Token: "token-1"}, nil
+}
+
 func (r *fakeInstanceRepository) qrcodeWrites() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -247,5 +251,80 @@ func TestLogoutFromPhoneIsSentOnceAndEndsSession(t *testing.T) {
 	expectNoEvent(t, webhook)
 	if !isClosed(session.killChan) {
 		t.Fatal("the session kept running after the logout")
+	}
+}
+
+// reconnectRecorder is the real service, except that it only records reconnections.
+type reconnectRecorder struct {
+	WhatsmeowService
+	reconnected chan string
+}
+
+func (r *reconnectRecorder) ReconnectClient(instanceId string) error {
+	r.reconnected <- instanceId
+	return nil
+}
+
+// When another client takes the connection over, the instance takes it back after a
+// back-off, unless it was disconnected or restarted in the meantime.
+func TestStreamReplacedReconnectsOnlyLiveSession(t *testing.T) {
+	const backoff = 50 * time.Millisecond
+	previous := streamReplacedBackoff
+	streamReplacedBackoff = backoff
+	t.Cleanup(func() { streamReplacedBackoff = previous })
+
+	tests := []struct {
+		name          string
+		duringBackoff func(w *whatsmeowService)
+		want          int
+	}{
+		{"left alone", func(*whatsmeowService) {}, 1},
+		{"disconnected", func(w *whatsmeowService) { w.CloseKillChannel(testInstanceID) }, 0},
+		{"restarted", func(w *whatsmeowService) { startSession(w, "") }, 0},
+		{"replaced sharing the kill channel", func(w *whatsmeowService) {
+			w.SetClient(testInstanceID, whatsmeow.NewClient(&store.Device{}, nil))
+		}, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w, _, _ := newLifecycleService(t)
+			session := startSession(w, "")
+			recorder := &reconnectRecorder{WhatsmeowService: w, reconnected: make(chan string, 4)}
+			session.service = recorder
+
+			session.myEventHandler(&events.StreamReplaced{})
+			tt.duringBackoff(w)
+			time.Sleep(6 * backoff)
+
+			if got := len(recorder.reconnected); got != tt.want {
+				t.Fatalf("reconnected %d times, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// ReconnectClient pauses before starting again; a disconnect in that pause must win.
+func TestReconnectIsCancelledByDisconnect(t *testing.T) {
+	w, _, _ := newLifecycleService(t)
+	old := startSession(w, "")
+
+	result := make(chan error, 1)
+	go func() { result <- w.ReconnectClient(testInstanceID) }()
+	waitFor(t, "the reconnection to reach its pause", func() bool {
+		ch := w.GetKillChannel(testInstanceID)
+		return ch != nil && ch != old.killChan
+	})
+	w.CloseKillChannel(testInstanceID)
+
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the reconnection ignored the disconnect")
+	}
+	if w.GetClient(testInstanceID) != nil || w.GetKillChannel(testInstanceID) != nil {
+		t.Fatal("the instance was started again after being disconnected")
 	}
 }
