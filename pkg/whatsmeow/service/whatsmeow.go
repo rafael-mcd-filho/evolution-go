@@ -836,6 +836,7 @@ func (mycli *MyClient) isCurrentSession() bool {
 // the rotation/self-timer are new. Runs in its own goroutine so it never blocks
 // the whatsmeow event dispatch.
 func (mycli *MyClient) handleQRCodes(codes []string) {
+	firstCodeTTL, nextCodeTTL := qrFirstCodeTTL, qrNextCodeTTL
 	go func() {
 		instanceID := mycli.userID
 		for i, code := range codes {
@@ -915,9 +916,9 @@ func (mycli *MyClient) handleQRCodes(codes []string) {
 				mycli.loggerWrapper.GetLogger(instanceID).LogError("[%s] Failed to marshal JSON for queue", instanceID)
 			}
 
-			timeout := qrNextCodeTTL
+			timeout := nextCodeTTL
 			if i == 0 {
-				timeout = qrFirstCodeTTL
+				timeout = firstCodeTTL
 			}
 			timer := time.NewTimer(timeout)
 			select {
