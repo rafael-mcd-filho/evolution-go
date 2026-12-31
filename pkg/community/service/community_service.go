@@ -1,0 +1,211 @@
+package community_service
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	instance_model "github.com/evolution-foundation/evolution-go/pkg/instance/model"
+	logger_wrapper "github.com/evolution-foundation/evolution-go/pkg/logger"
+	"github.com/evolution-foundation/evolution-go/pkg/utils"
+	whatsmeow_service "github.com/evolution-foundation/evolution-go/pkg/whatsmeow/service"
+	"github.com/gin-gonic/gin"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/types"
+)
+
+type CommunityService interface {
+	CreateCommunity(data *CreateCommunityStruct, instance *instance_model.Instance) (*types.GroupInfo, error)
+	CommunityAdd(data *AddParticipantStruct, instance *instance_model.Instance) (gin.H, error)
+	CommunityRemove(data *AddParticipantStruct, instance *instance_model.Instance) (gin.H, error)
+}
+
+type communityService struct {
+	clientPointer    map[string]*whatsmeow.Client
+	whatsmeowService whatsmeow_service.WhatsmeowService
+	loggerWrapper    *logger_wrapper.LoggerManager
+}
+
+type CreateCommunityStruct struct {
+	CommunityName string `json:"communityName"`
+}
+
+type AddParticipantStruct struct {
+	CommunityJID string   `json:"communityJid"`
+	GroupJID     []string `json:"groupJid"`
+}
+
+func parseCommunityGroupJID(raw string) (types.JID, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return types.EmptyJID, false
+	}
+	if !strings.Contains(trimmed, "@") {
+		trimmed = strings.TrimPrefix(trimmed, "+") + "@" + types.GroupServer
+	}
+	jid, ok := utils.ParseRecipientJID(trimmed)
+	if !ok || jid.User == "" || jid.Server != types.GroupServer {
+		return types.EmptyJID, false
+	}
+	return jid, true
+}
+
+func (c *communityService) ensureClientConnected(instanceId string) (*whatsmeow.Client, error) {
+	client := c.whatsmeowService.GetClient(instanceId)
+	c.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Checking client connection status - Client exists: %v", instanceId, client != nil)
+
+	if client == nil {
+		c.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] No client found, attempting to start new instance", instanceId)
+		err := c.whatsmeowService.StartInstance(instanceId)
+		if err != nil {
+			c.loggerWrapper.GetLogger(instanceId).LogError("[%s] Failed to start instance: %v", instanceId, err)
+			return nil, errors.New("no active session found")
+		}
+
+		c.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Instance started, waiting 2 seconds...", instanceId)
+		time.Sleep(2 * time.Second)
+
+		client = c.whatsmeowService.GetClient(instanceId)
+		c.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Checking new client - Exists: %v, Connected: %v",
+			instanceId,
+			client != nil,
+			client != nil && client.IsConnected())
+
+		if client == nil || !client.IsConnected() {
+			c.loggerWrapper.GetLogger(instanceId).LogError("[%s] New client validation failed - Exists: %v, Connected: %v",
+				instanceId,
+				client != nil,
+				client != nil && client.IsConnected())
+			return nil, errors.New("no active session found")
+		}
+	} else if !client.IsConnected() {
+		c.loggerWrapper.GetLogger(instanceId).LogError("[%s] Existing client is disconnected - Connected status: %v",
+			instanceId,
+			client.IsConnected())
+		return nil, errors.New("client disconnected")
+	}
+
+	if !client.IsLoggedIn() {
+		c.loggerWrapper.GetLogger(instanceId).LogError("[%s] Client is connected but not logged in", instanceId)
+		return nil, errors.New("client is not logged in")
+	}
+
+	c.loggerWrapper.GetLogger(instanceId).LogInfo("[%s] Client successfully validated - Connected: %v", instanceId, client.IsConnected())
+	return client, nil
+}
+
+func (c *communityService) CreateCommunity(data *CreateCommunityStruct, instance *instance_model.Instance) (*types.GroupInfo, error) {
+	client, err := c.ensureClientConnected(instance.Id)
+	if err != nil {
+		return nil, err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	resp, err := client.CreateGroup(ctx, whatsmeow.ReqCreateGroup{
+		Name: data.CommunityName,
+		GroupParent: types.GroupParent{
+			IsParent: true,
+		},
+	})
+	if err != nil {
+		c.loggerWrapper.GetLogger(instance.Id).LogError("[%s] error create community: %v", instance.Id, err)
+		return nil, err
+	}
+
+	return resp, nil
+}
+
+func (c *communityService) CommunityAdd(data *AddParticipantStruct, instance *instance_model.Instance) (gin.H, error) {
+	client, err := c.ensureClientConnected(instance.Id)
+	if err != nil {
+		return nil, err
+	}
+
+	communityJID, ok := parseCommunityGroupJID(data.CommunityJID)
+	if !ok {
+		c.loggerWrapper.GetLogger(instance.Id).LogError("[%s] error parse community jid: %s", instance.Id, data.CommunityJID)
+		return nil, errors.New("error parse community jid")
+	}
+
+	var successList []string
+	var failedList []string
+
+	for _, participant := range data.GroupJID {
+		groupJID, valid := parseCommunityGroupJID(participant)
+		if !valid {
+			c.loggerWrapper.GetLogger(instance.Id).LogError("[%s] invalid group jid for community link: %s", instance.Id, participant)
+			failedList = append(failedList, participant)
+			continue
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := client.LinkGroup(ctx, communityJID, groupJID)
+		cancel()
+		if err != nil {
+			c.loggerWrapper.GetLogger(instance.Id).LogError("[%s] error link group %s: %v", instance.Id, groupJID.String(), err)
+			failedList = append(failedList, groupJID.String())
+			continue
+		}
+		successList = append(successList, groupJID.String())
+	}
+
+	return gin.H{
+		"success": successList,
+		"failed":  failedList,
+	}, nil
+}
+
+func (c *communityService) CommunityRemove(data *AddParticipantStruct, instance *instance_model.Instance) (gin.H, error) {
+	client, err := c.ensureClientConnected(instance.Id)
+	if err != nil {
+		return nil, err
+	}
+
+	communityJID, ok := parseCommunityGroupJID(data.CommunityJID)
+	if !ok {
+		c.loggerWrapper.GetLogger(instance.Id).LogError("[%s] error parse community jid: %s", instance.Id, data.CommunityJID)
+		return nil, errors.New("error parse community jid")
+	}
+
+	var successList []string
+	var failedList []string
+
+	for _, participant := range data.GroupJID {
+		groupJID, valid := parseCommunityGroupJID(participant)
+		if !valid {
+			c.loggerWrapper.GetLogger(instance.Id).LogError("[%s] invalid group jid for community unlink: %s", instance.Id, participant)
+			failedList = append(failedList, participant)
+			continue
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := client.UnlinkGroup(ctx, communityJID, groupJID)
+		cancel()
+		if err != nil {
+			c.loggerWrapper.GetLogger(instance.Id).LogError("[%s] error unlink group %s: %v", instance.Id, groupJID.String(), err)
+			failedList = append(failedList, groupJID.String())
+			continue
+		}
+		successList = append(successList, groupJID.String())
+	}
+
+	return gin.H{
+		"success": successList,
+		"failed":  failedList,
+	}, nil
+}
+
+func NewCommunityService(
+	clientPointer map[string]*whatsmeow.Client,
+	whatsmeowService whatsmeow_service.WhatsmeowService,
+	loggerWrapper *logger_wrapper.LoggerManager,
+) CommunityService {
+	return &communityService{
+		clientPointer:    clientPointer,
+		whatsmeowService: whatsmeowService,
+		loggerWrapper:    loggerWrapper,
+	}
+}

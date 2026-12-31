@@ -1,0 +1,361 @@
+package routes
+
+import (
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	swaggerFiles "github.com/swaggo/files"
+	ginSwagger "github.com/swaggo/gin-swagger"
+
+	_ "github.com/evolution-foundation/evolution-go/docs"
+	call_handler "github.com/evolution-foundation/evolution-go/pkg/call/handler"
+	chat_handler "github.com/evolution-foundation/evolution-go/pkg/chat/handler"
+	community_handler "github.com/evolution-foundation/evolution-go/pkg/community/handler"
+	group_handler "github.com/evolution-foundation/evolution-go/pkg/group/handler"
+	instance_handler "github.com/evolution-foundation/evolution-go/pkg/instance/handler"
+	label_handler "github.com/evolution-foundation/evolution-go/pkg/label/handler"
+	message_handler "github.com/evolution-foundation/evolution-go/pkg/message/handler"
+	auth_middleware "github.com/evolution-foundation/evolution-go/pkg/middleware"
+	newsletter_handler "github.com/evolution-foundation/evolution-go/pkg/newsletter/handler"
+	poll_handler "github.com/evolution-foundation/evolution-go/pkg/poll/handler"
+	send_handler "github.com/evolution-foundation/evolution-go/pkg/sendMessage/handler"
+	server_handler "github.com/evolution-foundation/evolution-go/pkg/server/handler"
+	user_handler "github.com/evolution-foundation/evolution-go/pkg/user/handler"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"time"
+)
+
+var serverStartTime = time.Now()
+
+type Routes struct {
+	authMiddleware          auth_middleware.Middleware
+	jidValidationMiddleware *auth_middleware.JIDValidationMiddleware
+	instanceHandler         instance_handler.InstanceHandler
+	userHandler             user_handler.UserHandler
+	sendHandler             send_handler.SendHandler
+	messageHandler          message_handler.MessageHandler
+	chatHandler             chat_handler.ChatHandler
+	groupHandler            group_handler.GroupHandler
+	callHandler             call_handler.CallHandler
+	communityHandler        community_handler.CommunityHandler
+	labelHandler            label_handler.LabelHandler
+	newsletterHandler       newsletter_handler.NewsletterHandler
+	pollHandler             *poll_handler.PollHandler
+	serverHandler           server_handler.ServerHandler
+	version                 string
+	dbCheck                 func() bool
+}
+
+func (r *Routes) SetHealthInfo(version string, dbCheck func() bool) *Routes {
+	r.version = version
+	r.dbCheck = dbCheck
+	return r
+}
+
+func (r *Routes) AssignRoutes(eng *gin.Engine) {
+	// Configuração do CORS
+	eng.Use(func(c *gin.Context) {
+		c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
+		c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
+		c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		c.Writer.Header().Set("Access-Control-Allow-Headers", "Origin, Content-Type, Content-Length, Accept-Encoding, X-CSRF-Token, Authorization, Accept, Cache-Control, X-Requested-With, apikey, ApiKey")
+		c.Writer.Header().Set("Access-Control-Expose-Headers", "Content-Length")
+
+		if c.Request.Method == "OPTIONS" {
+			c.AbortWithStatus(200)
+			return
+		}
+
+		c.Next()
+	})
+
+	eng.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+
+	eng.GET("/favicon.ico", func(c *gin.Context) {
+		c.File("manager/dist/favicon.ico")
+	})
+	eng.HEAD("/favicon.ico", func(c *gin.Context) {
+		c.File("manager/dist/favicon.ico")
+	})
+
+	eng.GET("/manifest.webmanifest", func(c *gin.Context) {
+		c.File("manager/dist/manifest.webmanifest")
+	})
+	eng.HEAD("/manifest.webmanifest", func(c *gin.Context) {
+		c.File("manager/dist/manifest.webmanifest")
+	})
+
+	eng.GET("/health", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+		uptimeSec := int64(time.Since(serverStartTime).Seconds())
+		ver := r.version
+		if ver == "" || ver == "0.0.0" || ver == "dev" {
+			ver = "0.7.3"
+		}
+		dbStatus := "active"
+		status := "healthy"
+		if r.dbCheck == nil || !r.dbCheck() {
+			dbStatus = "disconnected"
+			status = "degraded"
+		}
+
+		var memStats runtime.MemStats
+		runtime.ReadMemStats(&memStats)
+		memoryAllocMB := math.Round((float64(memStats.Alloc)/1024.0/1024.0)*10) / 10
+		memorySysMB := math.Round((float64(memStats.Sys)/1024.0/1024.0)*10) / 10
+		goroutines := runtime.NumGoroutine()
+
+		c.JSON(http.StatusOK, gin.H{
+			"status":        status,
+			"version":       ver,
+			"database":      dbStatus,
+			"uptime":        uptimeSec,
+			"memoryAllocMb": memoryAllocMB,
+			"memorySysMb":   memorySysMB,
+			"goroutines":    goroutines,
+		})
+	})
+
+	eng.GET("/vite.svg", func(c *gin.Context) {
+		c.Header("Content-Type", "image/svg+xml")
+		c.String(http.StatusOK, `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>`)
+	})
+
+	// Rotas para o gerenciador React (sem autenticação)
+	eng.Static("/assets", "./manager/dist/assets")
+	eng.Static("/img", "./manager/dist/img")
+	eng.Static("/icons", "./manager/dist/icons")
+
+	// Ajuste nas rotas do manager para suportar client-side routing do React e arquivos estáticos
+	eng.GET("/manager/*any", func(c *gin.Context) {
+		param := c.Param("any")
+		filePath := filepath.Join("manager/dist", param)
+		if fi, err := os.Stat(filePath); err == nil && !fi.IsDir() {
+			c.File(filePath)
+			return
+		}
+		c.File("manager/dist/index.html")
+	})
+
+	eng.GET("/manager", func(c *gin.Context) {
+		c.File("manager/dist/index.html")
+	})
+
+	eng.GET("/server/ok", r.serverHandler.ServerOk)
+
+	routes := eng.Group("/instance")
+	{
+		routes.Use(r.authMiddleware.AuthAdmin)
+		{
+			routes.POST("/create", r.instanceHandler.Create)
+			routes.GET("/all", r.instanceHandler.All)
+			routes.DELETE("/delete/:instanceId", r.instanceHandler.Delete)
+			routes.POST("/proxy/:instanceId", r.instanceHandler.SetProxy)
+			routes.DELETE("/proxy/:instanceId", r.instanceHandler.DeleteProxy)
+			routes.POST("/forcereconnect/:instanceId", r.instanceHandler.ForceReconnect)
+			routes.GET("/logs/:instanceId", r.instanceHandler.GetLogs)
+		}
+	}
+
+	routes = eng.Group("/instance")
+	{
+		routes.Use(r.authMiddleware.AuthAdminOrInstance)
+		{
+			routes.GET("/info/:instanceId", r.instanceHandler.Info)
+			routes.GET("/connectionState/:instanceId", r.instanceHandler.ConnectionState)
+		}
+	}
+
+	routes = eng.Group("/instance")
+	{
+		routes.Use(r.authMiddleware.Auth)
+		{
+			routes.POST("/connect", r.instanceHandler.Connect)
+			routes.GET("/connect", r.instanceHandler.GetConnect)
+			routes.GET("/webhook", r.instanceHandler.GetConnect)
+			routes.GET("/info", r.instanceHandler.GetSelfInfo)
+			routes.GET("/status", r.instanceHandler.Status)
+			routes.GET("/qr", r.instanceHandler.Qr)
+			routes.POST("/pair", r.jidValidationMiddleware.ValidateJIDFields("phone", "number"), r.instanceHandler.Pair)
+			routes.POST("/disconnect", r.instanceHandler.Disconnect)
+			routes.POST("/reconnect", r.instanceHandler.Reconnect)
+			routes.DELETE("/logout", r.instanceHandler.Logout)
+			routes.GET("/:instanceId/advanced-settings", r.instanceHandler.GetAdvancedSettings)
+			routes.PUT("/:instanceId/advanced-settings", r.instanceHandler.UpdateAdvancedSettings)
+		}
+	}
+
+	routes = eng.Group("/send")
+	{
+		routes.Use(r.authMiddleware.Auth)
+		{
+			routes.POST("/text", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.sendHandler.SendText)
+			routes.POST("/link", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.sendHandler.SendLink)
+			routes.POST("/media", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.sendHandler.SendMedia)
+			routes.POST("/poll", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.sendHandler.SendPoll)
+			routes.POST("/sticker", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.sendHandler.SendSticker)
+			routes.POST("/location", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.sendHandler.SendLocation)
+			routes.POST("/contact", r.jidValidationMiddleware.ValidateContactFields(), r.sendHandler.SendContact) // TODO: send multiple contacts
+			routes.POST("/button", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.sendHandler.SendButton)
+			routes.POST("/list", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.sendHandler.SendList)
+			routes.POST("/carousel", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.sendHandler.SendCarousel)
+			routes.POST("/status/text", r.sendHandler.SendStatusText)
+			routes.POST("/status/media", r.sendHandler.SendStatusMedia)
+		}
+	}
+	routes = eng.Group("/user")
+	{
+		routes.Use(r.authMiddleware.Auth)
+		{
+			routes.POST("/info", r.jidValidationMiddleware.ValidateNumberField(), r.userHandler.GetUser)
+			routes.POST("/check", r.jidValidationMiddleware.ValidateNumberFieldWithFormatJid(), r.userHandler.CheckUser)
+			routes.POST("/avatar", r.jidValidationMiddleware.ValidateNumberField(), r.userHandler.GetAvatar)
+			routes.GET("/contacts", r.userHandler.GetContacts)
+			routes.GET("/privacy", r.userHandler.GetPrivacy)
+			routes.POST("/privacy", r.userHandler.SetPrivacy)
+			routes.POST("/block", r.jidValidationMiddleware.ValidateNumberField(), r.userHandler.BlockContact)
+			routes.POST("/unblock", r.jidValidationMiddleware.ValidateNumberField(), r.userHandler.UnblockContact)
+			routes.GET("/blocklist", r.userHandler.GetBlockList)
+			routes.POST("/profilePicture", r.userHandler.SetProfilePicture)
+			routes.POST("/profileName", r.userHandler.SetProfileName)
+			routes.POST("/profileStatus", r.userHandler.SetProfileStatus)
+		}
+	}
+	routes = eng.Group("/message")
+	{
+		routes.Use(r.authMiddleware.Auth)
+		{
+			routes.POST("/react", r.jidValidationMiddleware.ValidateJIDFields("number"), r.messageHandler.React)
+			routes.POST("/presence", r.jidValidationMiddleware.ValidateNumberField(), r.messageHandler.ChatPresence)
+			routes.POST("/markread", r.jidValidationMiddleware.ValidateNumberField(), r.messageHandler.MarkRead)
+			routes.POST("/markplayed", r.jidValidationMiddleware.ValidateNumberField(), r.messageHandler.MarkPlayed)
+			routes.POST("/downloadmedia", r.messageHandler.DownloadMedia)
+			routes.POST("/status", r.messageHandler.GetMessageStatus)
+			routes.POST("/delete", r.jidValidationMiddleware.ValidateJIDFields("chat", "number"), r.messageHandler.DeleteMessageEveryone)
+			routes.POST("/edit", r.jidValidationMiddleware.ValidateJIDFields("chat", "number"), r.messageHandler.EditMessage) // TODO: edit MediaMessage too
+		}
+	}
+	routes = eng.Group("/chat")
+	{
+		routes.Use(r.authMiddleware.Auth)
+		{
+			routes.POST("/pin", r.jidValidationMiddleware.ValidateJIDFields("chat", "number"), r.chatHandler.ChatPin)
+			routes.POST("/unpin", r.jidValidationMiddleware.ValidateJIDFields("chat", "number"), r.chatHandler.ChatUnpin)
+			routes.POST("/archive", r.jidValidationMiddleware.ValidateJIDFields("chat", "number"), r.chatHandler.ChatArchive)
+			routes.POST("/unarchive", r.jidValidationMiddleware.ValidateJIDFields("chat", "number"), r.chatHandler.ChatUnarchive)
+			routes.POST("/mute", r.jidValidationMiddleware.ValidateJIDFields("chat", "number"), r.chatHandler.ChatMute)
+			routes.POST("/unmute", r.jidValidationMiddleware.ValidateJIDFields("chat", "number"), r.chatHandler.ChatUnmute)
+			routes.POST("/history-sync", r.chatHandler.HistorySyncRequest)
+		}
+	}
+	routes = eng.Group("/group")
+	{
+		routes.Use(r.authMiddleware.Auth)
+		{
+			routes.GET("/list", r.groupHandler.ListGroups)
+			routes.POST("/info", r.jidValidationMiddleware.ValidateJIDFields("groupJid", "number"), r.groupHandler.GetGroupInfo)
+			routes.POST("/invitelink", r.jidValidationMiddleware.ValidateJIDFields("groupJid", "number"), r.groupHandler.GetGroupInviteLink)
+			routes.POST("/photo", r.jidValidationMiddleware.ValidateJIDFields("groupJid", "number"), r.groupHandler.SetGroupPhoto)
+			routes.POST("/name", r.jidValidationMiddleware.ValidateJIDFields("groupJid", "number"), r.groupHandler.SetGroupName)
+			routes.POST("/description", r.jidValidationMiddleware.ValidateJIDFields("groupJid", "number"), r.groupHandler.SetGroupDescription)
+			routes.POST("/create", r.jidValidationMiddleware.ValidateMultipleNumbers("participants"), r.groupHandler.CreateGroup)
+			routes.POST("/participant", r.jidValidationMiddleware.ValidateJIDFields("groupJid", "number"), r.groupHandler.UpdateParticipant)
+			routes.GET("/myall", r.groupHandler.GetMyGroups)
+			routes.POST("/join", r.groupHandler.JoinGroupLink)
+			routes.POST("/leave", r.jidValidationMiddleware.ValidateJIDFields("groupJid", "number"), r.groupHandler.LeaveGroup)
+			routes.POST("/settings", r.jidValidationMiddleware.ValidateJIDFields("groupJid", "number"), r.groupHandler.UpdateGroupSettings)
+		}
+	}
+	routes = eng.Group("/call")
+	{
+		routes.Use(r.authMiddleware.Auth)
+		{
+			routes.POST("/reject", r.jidValidationMiddleware.ValidateJIDFields("callCreator", "number"), r.callHandler.RejectCall)
+		}
+	}
+	routes = eng.Group("/community")
+	{
+		routes.Use(r.authMiddleware.Auth)
+		{
+			routes.POST("/create", r.communityHandler.CreateCommunity)
+			routes.POST("/add", r.jidValidationMiddleware.ValidateJIDFields("communityJid", "communityId"), r.communityHandler.CommunityAdd)
+			routes.POST("/remove", r.jidValidationMiddleware.ValidateJIDFields("communityJid", "communityId"), r.communityHandler.CommunityRemove)
+		}
+	}
+	routes = eng.Group("/label")
+	{
+		routes.Use(r.authMiddleware.Auth)
+		{
+			routes.POST("/chat", r.jidValidationMiddleware.ValidateJIDFields("jid", "number"), r.labelHandler.ChatLabel)
+			routes.POST("/message", r.labelHandler.MessageLabel)
+			routes.POST("/edit", r.labelHandler.EditLabel)
+			routes.GET("/list", r.labelHandler.GetLabels)
+		}
+	}
+	routes = eng.Group("/unlabel")
+	{
+		routes.Use(r.authMiddleware.Auth)
+		{
+			routes.POST("/chat", r.jidValidationMiddleware.ValidateJIDFields("jid", "number"), r.labelHandler.ChatUnlabel)
+			routes.POST("/message", r.labelHandler.MessageUnlabel)
+		}
+	}
+	routes = eng.Group("/newsletter")
+	{
+		routes.Use(r.authMiddleware.Auth)
+		{
+			routes.POST("/create", r.newsletterHandler.CreateNewsletter)
+			routes.GET("/list", r.newsletterHandler.ListNewsletter)
+			routes.POST("/info", r.jidValidationMiddleware.ValidateJIDFields("newsletterId"), r.newsletterHandler.GetNewsletter)
+			routes.POST("/link", r.jidValidationMiddleware.ValidateJIDFields("newsletterId"), r.newsletterHandler.GetNewsletterInvite)
+			routes.POST("/subscribe", r.jidValidationMiddleware.ValidateJIDFields("newsletterId"), r.newsletterHandler.SubscribeNewsletter)
+			routes.POST("/messages", r.jidValidationMiddleware.ValidateJIDFields("newsletterId"), r.newsletterHandler.GetNewsletterMessages)
+		}
+	}
+
+	// NOVO: Rotas de Enquetes (Polls)
+	routes = eng.Group("/polls")
+	{
+		routes.Use(r.authMiddleware.Auth)
+		{
+			routes.GET("/:pollMessageId/results", r.pollHandler.GetPollResults)
+		}
+	}
+
+}
+
+func NewRouter(
+	authMiddleware auth_middleware.Middleware,
+	instanceHandler instance_handler.InstanceHandler,
+	userHandler user_handler.UserHandler,
+	sendHandler send_handler.SendHandler,
+	messageHandler message_handler.MessageHandler,
+	chatHandler chat_handler.ChatHandler,
+	groupHandler group_handler.GroupHandler,
+	callHandler call_handler.CallHandler,
+	communityHandler community_handler.CommunityHandler,
+	labelHandler label_handler.LabelHandler,
+	newsletterHandler newsletter_handler.NewsletterHandler,
+	pollHandler *poll_handler.PollHandler,
+	serverHandler server_handler.ServerHandler,
+) *Routes {
+	return &Routes{
+		authMiddleware:          authMiddleware,
+		jidValidationMiddleware: auth_middleware.NewJIDValidationMiddleware(),
+		instanceHandler:         instanceHandler,
+		userHandler:             userHandler,
+		sendHandler:             sendHandler,
+		messageHandler:          messageHandler,
+		chatHandler:             chatHandler,
+		groupHandler:            groupHandler,
+		callHandler:             callHandler,
+		communityHandler:        communityHandler,
+		labelHandler:            labelHandler,
+		newsletterHandler:       newsletterHandler,
+		pollHandler:             pollHandler,
+		serverHandler:           serverHandler,
+	}
+}
